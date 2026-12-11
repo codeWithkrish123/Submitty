@@ -304,7 +304,7 @@ class LateController extends AbstractController {
         return new WebResponse(
             'LateDaysTable',
             'showLateTabletoInstructor',
-            LateDays::fromUser($this->core, $user)
+            LateDays::fromUser($this->core, $user, true)
         );
     }
 

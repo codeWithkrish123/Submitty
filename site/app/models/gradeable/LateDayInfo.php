@@ -44,7 +44,7 @@ class LateDayInfo extends AbstractModel {
      * @var int The number exceptions allowed for the user on this assignment */
     protected $late_day_exceptions = null;
     /** @prop
-     * @var string The reason for a given late day exception */
+     * @var string|null The reason for a given late day exception */
     protected $reason_for_exception = null;
     /** @prop
      * @var int The update to late days remaining based on this late day event */
@@ -107,7 +107,8 @@ class LateDayInfo extends AbstractModel {
      * @return LateDayInfo
      */
     public static function fromGradeableLateDaysRemaining(Core $core, User $user, GradedGradeable $graded_gradeable, int $late_days_remaining) {
-        $late_days_allowed = $graded_gradeable->getGradeable()->getLateDays();
+        $gradeable = $graded_gradeable->getGradeable();
+        $late_days_allowed = $gradeable->isLateSubmissionAllowed() ? $gradeable->getLateDays() : 0;
         $auto_graded_gradeable = $graded_gradeable->getAutoGradedGradeable();
         $submission_days_late = $auto_graded_gradeable->hasActiveVersion() ? $auto_graded_gradeable->getActiveVersionInstance()->getDaysLate() : 0;
         $exceptions = $graded_gradeable->getLateDayException($user);
@@ -180,7 +181,7 @@ class LateDayInfo extends AbstractModel {
         return [
             'gradeable_title' => $this->graded_gradeable->getGradeable()->getTitle(),
             'submission_due_date' => $this->graded_gradeable->getGradeable()->hasDueDate() ? $this->graded_gradeable->getGradeable()->getSubmissionDueDate()->format('m/d/y') : null,
-            'g_allowed_late_days' => $this->graded_gradeable->getGradeable()->getLateDays(),
+            'g_allowed_late_days' => $this->isLateSubmissionAllowed() ? $this->graded_gradeable->getGradeable()->getLateDays() : 0,
             'exceptions' => $this->getLateDayException(),
             'status' => $this->getStatus(),
             'late_days_remaining' => $this->late_days_remaining,
@@ -290,10 +291,17 @@ class LateDayInfo extends AbstractModel {
     }
 
     /**
+     * Returns true if late submissions are allowed for this gradeable
+     */
+    public function isLateSubmissionAllowed(): bool {
+        return $this->graded_gradeable !== null && $this->graded_gradeable->getGradeable()->isLateSubmissionAllowed();
+    }
+
+    /**
      * Gets the reason for an excused absence extension
      */
     public function getReasonForException(): string {
-        return $this->reason_for_exception;
+        return $this->reason_for_exception ?? '';
     }
 
     /**
@@ -343,6 +351,9 @@ class LateDayInfo extends AbstractModel {
             case self::STATUS_LATE:
                 return 'Late';
             case self::STATUS_BAD:
+                if (!$this->isLateSubmissionAllowed()) {
+                    return 'Bad (late submissions not accepted)';
+                }
                 $days_late = $this->getDaysLate();
                 if ($days_late > $this->late_days_remaining) {
                     return 'Bad (too many late days used this term)';

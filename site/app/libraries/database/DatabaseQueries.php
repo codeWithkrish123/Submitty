@@ -1318,6 +1318,27 @@ WHERE term=? AND course=? AND user_id=?",
         return $solution_array;
     }
 
+    /**
+     * Get all late day exceptions indexed by gradeable id for a user
+     * @return array<string, array{late_day_exceptions: int, reason_for_exception: string}>
+     */
+    public function getLateDayExceptionsForUser(string $user_id): array {
+        $this->course_db->query(
+            "SELECT g_id, late_day_exceptions, reason_for_exception
+             FROM late_day_exceptions
+             WHERE user_id=?",
+            [$user_id]
+        );
+        $exceptions = [];
+        foreach ($this->course_db->rows() as $row) {
+            $exceptions[$row['g_id']] = [
+                'late_day_exceptions' => intval($row['late_day_exceptions']),
+                'reason_for_exception' => $row['reason_for_exception'] ?? '',
+            ];
+        }
+        return $exceptions;
+    }
+
     // Moved from class LateDaysCalculation on port from TAGrading server.  May want to incorporate late day information into gradeable object rather than having a separate query
     public function getLateDayUpdates($user_id) {
         if ($user_id != null) {

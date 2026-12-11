@@ -68,10 +68,15 @@ class LateDays extends AbstractModel {
 
             // Grab cache if $useCache is true
             $gradeable_cache = $late_day_cache[$id] ?? null;
+            $is_no_late_gradeable = isset($event['gg']) && !$event['gg']->getGradeable()->isLateSubmissionAllowed();
 
-            // Recalculate if cache not available
-            if (!$useCache || $gradeable_cache == null) {
-                // Set use cache to false since all future late day info is now stale
+            if ($is_no_late_gradeable) {
+                // Non-late-submission gradeables are omitted from late_day_cache and cannot
+                // charge term late days, so compute directly without invalidating $useCache.
+                $info = $this->getLateDayInfoFromPrevious($prev_late_days_available, $event);
+            }
+            elseif (!$useCache || $gradeable_cache == null) {
+                // Recalculate if cache not available; mark future late day info stale
                 $useCache = false;
                 $info = $this->getLateDayInfoFromPrevious($prev_late_days_available, $event);
             }
@@ -92,7 +97,7 @@ class LateDays extends AbstractModel {
 
             $this->late_day_info[$id] = $info;
             // If the cache wasn't used, the value has been updated
-            if (!$useCache && ($reCache)) {
+            if (!$is_no_late_gradeable && !$useCache && ($reCache)) {
                 $this->core->getQueries()->addLateDayCacheForUser($user, $info);
             }
         }
@@ -154,15 +159,20 @@ class LateDays extends AbstractModel {
      * Test if the current user is allowed to view late day info for this gradeable
      * @param Core $core
      * @param Gradeable $gradeable
+     * @param bool $include_no_late_submissions Whether to include gradeables where late submissions are disabled
      * @return bool True if they are
      */
-    public static function filterCanView(Core $core, Gradeable $gradeable) {
+    public static function filterCanView(Core $core, Gradeable $gradeable, bool $include_no_late_submissions = false) {
         if ($gradeable->getType() !== GradeableType::ELECTRONIC_FILE) {
             return false;
         }
 
         // Don't show the students gradeables they don't submit for / don't have due dates
-        if (!$gradeable->isStudentSubmit() || !$gradeable->hasDueDate() || !$gradeable->isLateSubmissionAllowed()) {
+        if (
+            !$gradeable->isStudentSubmit()
+            || !$gradeable->hasDueDate()
+            || (!$include_no_late_submissions && !$gradeable->isLateSubmissionAllowed())
+        ) {
             return false;
         }
 
@@ -193,22 +203,55 @@ class LateDays extends AbstractModel {
      * Create a new LateDay instance for a given user
      * @param Core $core
      * @param User $user
+     * @param bool $include_no_late_submissions Whether to include gradeables where late submissions are disabled
      * @return LateDays
      */
-    public static function fromUser(Core $core, User $user) {
+    public static function fromUser(Core $core, User $user, bool $include_no_late_submissions = false) {
         $gradeables = [];
         $graded_gradeables = [];
         // TODO: filter out the gradeable at the QUERY level if possible
         foreach ($core->getQueries()->getGradeableConfigs(null, ['submission_due_date', 'grade_released_date', 'g_id']) as $g) {
             // User the 'core' user since it is the one permission checks are done for
-            if (!LateDays::filterCanView($core, $g)) {
+            if (!LateDays::filterCanView($core, $g, $include_no_late_submissions)) {
                 continue;
             }
             $gradeables[] = $g;
         }
+        $found_gradeable_ids = [];
         foreach ($core->getQueries()->getGradedGradeables($gradeables, $user->getId()) as $gg) {
+            $found_gradeable_ids[$gg->getGradeableId()] = true;
             $graded_gradeables[] = $gg;
         }
+
+        // Team gradeables where the user has not formed/joined a team yet do not return a row from
+        // getGradedGradeables(). Synthesize a fallback GradedGradeable so they still appear on the
+        // late days table along with any pre-entered late day exceptions for this user.
+        $user_exceptions = null;
+        foreach ($gradeables as $gradeable) {
+            $gradeable_id = $gradeable->getId();
+            if (isset($found_gradeable_ids[$gradeable_id])) {
+                continue;
+            }
+            if ($user_exceptions === null) {
+                $user_exceptions = $core->getQueries()->getLateDayExceptionsForUser($user->getId());
+            }
+            $exception = $user_exceptions[$gradeable_id] ?? [
+                'late_day_exceptions' => 0,
+                'reason_for_exception' => '',
+            ];
+            $fallback_gg = new GradedGradeable(
+                $core,
+                $gradeable,
+                new Submitter($core, $user),
+                [
+                    'late_day_exceptions' => [$user->getId() => $exception['late_day_exceptions']],
+                    'reasons_for_exceptions' => [$user->getId() => $exception['reason_for_exception']],
+                ]
+            );
+            $fallback_gg->setAutoGradedGradeable(new AutoGradedGradeable($core, $fallback_gg, []));
+            $graded_gradeables[] = $fallback_gg;
+        }
+
         return new LateDays($core, $user, $graded_gradeables);
     }
 
@@ -286,7 +329,8 @@ class LateDays extends AbstractModel {
 
         if (isset($event['gg'])) {
             $graded_gradeable = $event['gg'];
-            $late_days_allowed = $graded_gradeable->getGradeable()->getLateDays();
+            $gradeable = $graded_gradeable->getGradeable();
+            $late_days_allowed = $gradeable->isLateSubmissionAllowed() ? $gradeable->getLateDays() : 0;
             $auto_graded_gradeable = $graded_gradeable->getAutoGradedGradeable();
             $submission_days_late = $auto_graded_gradeable->hasActiveVersion() ? $auto_graded_gradeable->getActiveVersionInstance()->getDaysLate() : 0;
             $exceptions = $graded_gradeable->getLateDayException($this->user);

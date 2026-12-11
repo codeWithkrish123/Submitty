@@ -16,13 +16,14 @@ use app\models\User;
 use tests\BaseUnitTest;
 
 class LateDaysTester extends BaseUnitTest {
-    private function mockGradedGradeable(string $gradeable_id, string $due_date, int $late_days, string $submission_date, int $late_day_exception) {
+    private function mockGradedGradeable(string $gradeable_id, string $due_date, int $late_days, string $submission_date, int $late_day_exception, bool $late_submission_allowed = true) {
         $gradeable = $this->createMockModel(Gradeable::class);
         $gradeable->method('getSubmissionDueDate')->willReturn(new \DateTime($due_date));
         $gradeable->method('getLateDays')->willReturn($late_days);
         $gradeable->method('getId')->willReturn($gradeable_id);
         $gradeable->method('getType')->willReturn(GradeableType::ELECTRONIC_FILE);
         $gradeable->method('hasDueDate')->willReturn(true);
+        $gradeable->method('isLateSubmissionAllowed')->willReturn($late_submission_allowed);
 
         $auto_graded_gradeable = $this->createMockModel(AutoGradedGradeable::class);
         if ($submission_date !== '') {
@@ -278,6 +279,121 @@ class LateDaysTester extends BaseUnitTest {
         $gradeable->method('isTaViewOpen')->willReturn(true);
         $gradeable->method('isSubmissionOpen')->willReturn(true);
         $this->assertTrue(LateDays::filterCanView($core, $gradeable));
+
+        $no_late_gradeable = $this->createMockModel(Gradeable::class);
+        $no_late_gradeable->method('getType')->willReturn(\app\libraries\GradeableType::ELECTRONIC_FILE);
+        $no_late_gradeable->method('isStudentSubmit')->willReturn(true);
+        $no_late_gradeable->method('hasDueDate')->willReturn(true);
+        $no_late_gradeable->method('isLateSubmissionAllowed')->willReturn(false);
+        $no_late_gradeable->method('hasAutoGradingConfig')->willReturn(true);
+        $no_late_gradeable->method('isStudentView')->willReturn(true);
+        $no_late_gradeable->method('isTaViewOpen')->willReturn(true);
+        $no_late_gradeable->method('isSubmissionOpen')->willReturn(true);
+        $this->assertFalse(LateDays::filterCanView($core, $no_late_gradeable));
+        $this->assertTrue(LateDays::filterCanView($core, $no_late_gradeable, true));
+    }
+
+    public function testNoLateSubmissionGradeablePreservesCacheAndZeroCharge() {
+        $due_date = '10-10-2010 11:59:59';
+        $due_date_p1d = '11-10-2010 11:59:59';
+        $due_date_p2d = '12-10-2010 11:59:59';
+
+        $no_late_gg = $this->mockGradedGradeable('no_late_hw', $due_date, 3, $due_date_p2d, 0, false);
+        $late_gg = $this->mockGradedGradeable('late_hw', $due_date_p1d, 3, $due_date_p2d, 0, true);
+
+        // Cache only contains the late-submission-allowed gradeable (mirrors late_day_cache SQL view)
+        $cache = [
+            'late_hw' => [
+                'late_days_allowed' => 3,
+                'late_day_date' => new \DateTime($due_date_p1d),
+                'submission_days_late' => 1,
+                'late_day_exceptions' => 0,
+                'late_days_remaining' => 4,
+                'late_days_change' => -1,
+            ],
+        ];
+        $core = $this->mockCore(5, [], $cache);
+        $core->getQueries()->expects($this->never())->method('addLateDayCacheForUser');
+        $late_days = new LateDays($core, $this->mockUser('testuser'), [$no_late_gg, $late_gg], null, true);
+
+        $no_late_info = $late_days->getLateDayInfoByGradeable($this->mockGradeable('no_late_hw'));
+        $this->assertNotNull($no_late_info);
+        $this->assertFalse($no_late_info->isLateSubmissionAllowed());
+        $this->assertEquals(0, $no_late_info->getAssignmentAllowedLateDays());
+        $this->assertEquals(0, $no_late_info->getLateDaysCharged());
+        $this->assertEquals(LateDayInfo::STATUS_BAD, $no_late_info->getStatus());
+        $this->assertEquals('Bad (late submissions not accepted)', $no_late_info->getStatusMessage());
+
+        $late_info = $late_days->getLateDayInfoByGradeable($this->mockGradeable('late_hw'));
+        $this->assertNotNull($late_info);
+        $this->assertTrue($late_info->isLateSubmissionAllowed());
+        $this->assertEquals(1, $late_info->getLateDaysCharged());
+        $this->assertEquals(4, $late_days->getLateDaysRemaining());
+    }
+
+    public function testFromUserIncludesUnteamedAndNoLateGradeables() {
+        $due_date = new \DateTime('10-10-2010 11:59:59');
+
+        $user = $this->mockUser('student');
+        $user->method('accessAdmin')->willReturn(false);
+        $user->method('accessGrading')->willReturn(false);
+
+        $no_late_gradeable = $this->createMockModel(Gradeable::class);
+        $no_late_gradeable->method('getId')->willReturn('no_late_hw');
+        $no_late_gradeable->method('getTitle')->willReturn('No Late Homework');
+        $no_late_gradeable->method('getType')->willReturn(GradeableType::ELECTRONIC_FILE);
+        $no_late_gradeable->method('isStudentSubmit')->willReturn(true);
+        $no_late_gradeable->method('hasDueDate')->willReturn(true);
+        $no_late_gradeable->method('getSubmissionDueDate')->willReturn($due_date);
+        $no_late_gradeable->method('isLateSubmissionAllowed')->willReturn(false);
+        $no_late_gradeable->method('getLateDays')->willReturn(2);
+        $no_late_gradeable->method('hasAutogradingConfig')->willReturn(true);
+        $no_late_gradeable->method('isStudentView')->willReturn(true);
+        $no_late_gradeable->method('isTaViewOpen')->willReturn(true);
+        $no_late_gradeable->method('isSubmissionOpen')->willReturn(true);
+
+        $unteamed_gradeable = $this->createMockModel(Gradeable::class);
+        $unteamed_gradeable->method('getId')->willReturn('team_hw');
+        $unteamed_gradeable->method('getTitle')->willReturn('Team Homework');
+        $unteamed_gradeable->method('getType')->willReturn(GradeableType::ELECTRONIC_FILE);
+        $unteamed_gradeable->method('isStudentSubmit')->willReturn(true);
+        $unteamed_gradeable->method('hasDueDate')->willReturn(true);
+        $unteamed_gradeable->method('getSubmissionDueDate')->willReturn(new \DateTime('11-10-2010 11:59:59'));
+        $unteamed_gradeable->method('isLateSubmissionAllowed')->willReturn(true);
+        $unteamed_gradeable->method('getLateDays')->willReturn(3);
+        $unteamed_gradeable->method('hasAutogradingConfig')->willReturn(true);
+        $unteamed_gradeable->method('isStudentView')->willReturn(true);
+        $unteamed_gradeable->method('isTaViewOpen')->willReturn(true);
+        $unteamed_gradeable->method('isSubmissionOpen')->willReturn(true);
+
+        $core = $this->createMockCore([], [], [
+            'getGradeableConfigs' => [$no_late_gradeable, $unteamed_gradeable],
+            'getGradedGradeables' => [],
+            'getLateDayExceptionsForUser' => [
+                'team_hw' => [
+                    'late_day_exceptions' => 2,
+                    'reason_for_exception' => 'Illness',
+                ],
+            ],
+            'getLateDayUpdates' => [],
+            'getLateDayCacheForUser' => [],
+        ]);
+        $core->method('getUser')->willReturn($user);
+        $core->getConfig()->method('getDefaultStudentLateDays')->willReturn(4);
+
+        $late_days = LateDays::fromUser($core, $user, true);
+
+        $no_late_info = $late_days->getLateDayInfoByGradeable($no_late_gradeable);
+        $this->assertNotNull($no_late_info);
+        $this->assertFalse($no_late_info->isLateSubmissionAllowed());
+        $this->assertEquals(0, $no_late_info->getAssignmentAllowedLateDays());
+
+        $team_info = $late_days->getLateDayInfoByGradeable($unteamed_gradeable);
+        $this->assertNotNull($team_info);
+        $this->assertTrue($team_info->isLateSubmissionAllowed());
+        $this->assertEquals(2, $team_info->getLateDayException());
+        $this->assertEquals('Illness', $team_info->getReasonForException());
+        $this->assertEquals(4, $late_days->getLateDaysRemaining());
     }
 
     public function testGetGradeablesByStatus() {

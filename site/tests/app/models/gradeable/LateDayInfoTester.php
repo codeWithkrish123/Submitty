@@ -14,12 +14,13 @@ use app\models\User;
 use tests\BaseUnitTest;
 
 class LateDayInfoTester extends BaseUnitTest {
-    protected function makeLateDayInfo(string $due_date, int $late_days, string $submission_date, int $late_day_exception, int $late_days_remaining) {
+    protected function makeLateDayInfo(string $due_date, int $late_days, string $submission_date, int $late_day_exception, int $late_days_remaining, bool $late_submission_allowed = true) {
         $core = $this->createMock(Core::class);
 
         $gradeable = $this->createMockModel(Gradeable::class);
         $gradeable->method('getSubmissionDueDate')->willReturn(new \DateTime($due_date));
         $gradeable->method('getLateDays')->willReturn($late_days);
+        $gradeable->method('isLateSubmissionAllowed')->willReturn($late_submission_allowed);
 
         $auto_graded_gradeable = $this->createMockModel(AutoGradedGradeable::class);
         if ($submission_date !== '') {
@@ -214,5 +215,59 @@ class LateDayInfoTester extends BaseUnitTest {
         $this->assertFalse(LateDayInfo::isValidStatus(LateDayInfo::STATUS_NO_ACTIVE_VERSION));
         $this->assertFalse(LateDayInfo::isValidStatus(-1));
         $this->assertFalse(LateDayInfo::isValidStatus(4));
+    }
+
+    public function testNoLateSubmissionAllowed() {
+        $core = $this->createMock(Core::class);
+        $due_date = '10-10-2010 11:59:59';
+        $submission_date = '12-10-2010 11:00:00';
+
+        $gradeable = $this->createMockModel(Gradeable::class);
+        $gradeable->method('getSubmissionDueDate')->willReturn(new \DateTime($due_date));
+        $gradeable->method('getLateDays')->willReturn(3);
+        $gradeable->method('isLateSubmissionAllowed')->willReturn(false);
+
+        $auto_graded_version = $this->createMockModel(AutoGradedVersion::class);
+        $auto_graded_version->method('getSubmissionTime')->willReturn(new \DateTime($submission_date));
+        $auto_graded_version->method('getDaysLate')->willReturn(DateUtils::calculateDayDiff($due_date, $submission_date));
+
+        $auto_graded_gradeable = $this->createMockModel(AutoGradedGradeable::class);
+        $auto_graded_gradeable->method('getActiveVersionInstance')->willReturn($auto_graded_version);
+        $auto_graded_gradeable->method('hasActiveVersion')->willReturn(true);
+
+        $user = $this->createMock(User::class);
+        $submitter = $this->createMock(Submitter::class);
+        $submitter->method('hasUser')->willReturn(true);
+
+        $graded_gradeable = $this->createMockModel(GradedGradeable::class);
+        $graded_gradeable->method('getGradeableId')->willReturn('no_late_hw');
+        $graded_gradeable->method('getGradeable')->willReturn($gradeable);
+        $graded_gradeable->method('getSubmitter')->willReturn($submitter);
+        $graded_gradeable->method('getAutoGradedGradeable')->willReturn($auto_graded_gradeable);
+        $graded_gradeable->method('getLateDayException')->willReturn(0);
+        $graded_gradeable->method('getReasonForException')->willReturn('');
+
+        $ldi = LateDayInfo::fromGradeableLateDaysRemaining($core, $user, $graded_gradeable, 5);
+
+        $this->assertFalse($ldi->isLateSubmissionAllowed());
+        $this->assertEquals(0, $ldi->getAssignmentAllowedLateDays());
+        $this->assertEquals(0, $ldi->getLateDaysCharged());
+        $this->assertEquals(5, $ldi->getLateDaysRemaining());
+        $this->assertEquals(LateDayInfo::STATUS_BAD, $ldi->getStatus());
+        $this->assertEquals('Bad (late submissions not accepted)', $ldi->getStatusMessage());
+        $this->assertEquals('', $ldi->getReasonForException());
+
+        // Verify null/missing reason_for_exception in event_info falls back to empty string
+        $ldi_null_reason = new LateDayInfo($core, $user, [
+            'graded_gradeable' => $graded_gradeable,
+            'late_days_allowed' => 0,
+            'late_day_date' => new \DateTime($due_date),
+            'submission_days_late' => 0,
+            'late_day_exceptions' => 0,
+            'reason_for_exception' => null,
+            'late_days_remaining' => 5,
+            'late_days_change' => 0,
+        ]);
+        $this->assertSame('', $ldi_null_reason->getReasonForException());
     }
 }
